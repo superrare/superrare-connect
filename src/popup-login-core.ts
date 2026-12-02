@@ -42,7 +42,6 @@ const connectRequestOriginChallengeSchema = z.object({
   nonce: z.string().min(1).max(128),
 });
 
-/** Parses only challenges from the captured hosted window for this login. */
 export function parseConnectRequestOriginChallenge(input: {
   data: unknown;
   origin: string;
@@ -63,7 +62,6 @@ export function parseConnectRequestOriginChallenge(input: {
   return { intentId: parsed.data.intentId, nonce: parsed.data.nonce };
 }
 
-/** Legacy window adapters need not implement postMessage; browser delivery does. */
 export function hasConnectPostMessage(value: unknown): value is {
   postMessage: (message: unknown, targetOrigin: string) => void;
 } {

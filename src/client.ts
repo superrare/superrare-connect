@@ -159,11 +159,6 @@ export type SuperRareConnectClientOptions = ConnectAuthApiOptions & {
     open?: ConnectPopupOpener;
     /** Message-event source for the login callback; defaults to the window. */
     messageEvents?: ConnectPopupMessageEvents;
-    /**
-     * Page-visibility source for legacy login; defaults to the document.
-     * Legacy login claims its result when this page becomes visible again.
-     * Browser-delivered login never claims a missed callback.
-     */
     visibilityEvents?: ConnectPopupVisibilityEvents;
   };
   /**
@@ -224,7 +219,6 @@ export type ConnectEmbedOptions = {
 export type ConnectAuthLoginParams = {
   returnPath?: string;
   initiatingOrigin?: string;
-  /** Opt in to a live origin handshake and postMessage-only login delivery. */
   authDelivery?: 'browser';
 };
 
@@ -1001,8 +995,6 @@ export function createSuperRareClient(
     return new Promise<ConnectPopupLoginResult>((resolve, reject) => {
       let answeredOriginChallenge = false;
       let settled = false;
-      // Once an exchange starts, only its completion deadline applies until
-      // commit. The profile lookup cannot undo a committed login.
       let exchanging = false;
       let committed = false;
       let completionDeadline = 0;
@@ -1022,10 +1014,7 @@ export function createSuperRareClient(
             deliveryNonce,
             status,
           }, input.connectOrigin);
-        } catch {
-          // A lost result cannot undo a committed session. Hosted delivery
-          // times out and asks the user to restart from the requesting site.
-        }
+        } catch {}
       };
       let unsubscribe: () => void = () => {};
       let unsubscribeVisibility: () => void = () => {};
@@ -1273,8 +1262,6 @@ export function createSuperRareClient(
           }
 
           if (isPopupClosed(input.popup)) {
-            // Browser delivery allows one extra poll interval for a callback
-            // already queued when the opener observes the closed popup.
             if (browserDelivery) {
               closedObservedAt ??= Date.now();
               if (Date.now() - closedObservedAt < POPUP_POLL_INTERVAL_MS) continue;
@@ -1313,12 +1300,6 @@ export function createSuperRareClient(
       );
     }
 
-    // The popup must open before the first await to stay inside the user
-    // gesture; it navigates once the intent exists. A blocked window fails
-    // the login before any intent is created — there is no same-page
-    // fallback. A legacy prepared login can open directly at the hosted page;
-    // browser delivery opens blank so its challenge watcher is listening
-    // before even a prepared intent navigates.
     const popup = openHostedWindow(
       `superrare-connect-login-${createConnectPopupName()}`,
       embedOptions === undefined && params.authDelivery !== 'browser' ? prepared?.popupUrl : undefined,
@@ -1329,7 +1310,7 @@ export function createSuperRareClient(
     if (params.authDelivery === 'browser') {
       const source = embedOptions === undefined ? popup : embeddedMessageSources.get(popup);
       if (!hasConnectPostMessage(source)) {
-        try { popup.close(); } catch { /* Preserve the capability error. */ }
+        try { popup.close(); } catch {}
         throw new Error('Browser auth delivery requires the actual hosted window with callable postMessage; use iframe.contentWindow or the window.open result.');
       }
       prepared = takePreparedLogin(params);
@@ -1473,7 +1454,6 @@ export function createSuperRareClient(
         ? undefined
         : parseStoredPendingConnectAuth(storedPendingAuth),
       callbackParams,
-      // Redirect callbacks are always legacy; browser pending records must fail.
       authDelivery: undefined,
     });
     if (!verification.ok) throw new ConnectAuthPendingError(verification.error);
