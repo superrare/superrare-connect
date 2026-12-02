@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ConnectEmbedUnavailableError,
+  ConnectBrowserLoginError,
   createSuperRareClient,
   type ConnectDisplay,
   type ConnectEmbedWindow,
@@ -91,6 +92,7 @@ function harness(input: {
   };
   const callback = (fields: Record<string, unknown> = {}): Record<string, unknown> => ({
     type: 'superrare-connect:auth-callback', intentId, state, code: 'one-time-code', ...fields,
+    ...(input.browserDelivery ? { deliveryNonce: 'frame-delivery-nonce' } : {}),
   });
   return {
     client, frame, source, urls, requests, unavailable, settled, popupOpen, responses,
@@ -112,8 +114,7 @@ describe('browser-delivered embedded login', () => {
     vi.useFakeTimers();
     vi.stubGlobal('location', { origin: 'https://game.test' });
     const h = harness({ browserDelivery: true, onNavigate: () => {
-      h.emit(h.callback());
-      expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/exchange');
+      expect(h.responses).toEqual([]);
       h.emit(challenge);
       h.emit(h.callback());
     } });
@@ -121,26 +122,26 @@ describe('browser-delivered embedded login', () => {
     await expect(h.client.auth.login({ authDelivery: 'browser' })).resolves.toMatchObject({ status: 'authenticated' });
     expect(h.responses).toEqual([{ message: {
       type: 'superrare-connect:request-origin-response', intentId, nonce: challenge.nonce,
+    }, targetOrigin: origin }, { message: {
+      type: 'superrare-connect:auth-delivery-result', intentId,
+      deliveryNonce: 'frame-delivery-nonce', status: 'authenticated',
     }, targetOrigin: origin }]);
     expect(h.client.auth.getSession()?.sessionId).toBe('embed-session');
+    expect(h.urls).toHaveLength(1);
     expect(h.frame.closed).toBe(false);
     expect(h.popupOpen).not.toHaveBeenCalled();
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/claim');
   });
 
-  it.each(['source', 'origin', 'intent', 'empty nonce', 'long nonce'] as const)('does not authorize callbacks after a challenge with wrong %s', async (mismatch) => {
+  it('ignores challenges and callbacks outside the captured iframe, Connect origin and active intent', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('location', { origin: 'https://game.test' });
     const h = harness({ browserDelivery: true });
     const pending = h.client.auth.login({ authDelivery: 'browser' });
     await h.navigated();
-    h.emit({
-      ...challenge,
-      ...(mismatch === 'intent' ? { intentId: 'other-intent' } : {}),
-      ...(mismatch === 'empty nonce' ? { nonce: '' } : {}),
-      ...(mismatch === 'long nonce' ? { nonce: 'x'.repeat(129) } : {}),
-    }, mismatch === 'source' ? { source: {} } : mismatch === 'origin' ? { origin: 'https://evil.test' } : {});
-    h.emit(h.callback());
+    h.emit(challenge, { source: {} });
+    h.emit(challenge, { origin: 'https://evil.test' });
+    h.emit({ ...challenge, intentId: 'other-intent' });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.responses).toEqual([]);
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/exchange');
@@ -165,7 +166,7 @@ describe('browser-delivered embedded login', () => {
     expect(requestedPaths(h.requests)).toContain(`/v1/connect/intents/${intentId}`);
     expect(h.client.auth.getSession()).toBeUndefined();
     h.frame.close();
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(4000);
     await expect(pending).resolves.toEqual({ status: 'cancelled' });
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/claim');
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/exchange');
@@ -178,6 +179,7 @@ describe('browser-delivered embedded login', () => {
     await expect(h.client.auth.login({ authDelivery: 'browser' })).rejects.toThrow('callable postMessage');
     expect(h.urls).toEqual([]);
     expect(h.frame.closed).toBe(true);
+    expect(h.requests).toEqual([]);
     expect(h.popupOpen).not.toHaveBeenCalled();
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/claim');
   });
@@ -187,7 +189,7 @@ describe('browser-delivered embedded login', () => {
     vi.stubGlobal('location', { origin: 'https://game.test' });
     const h = harness({ browserDelivery: true, onResponse: () => { throw new Error('Window unavailable.'); } });
     const pending = h.client.auth.login({ authDelivery: 'browser' });
-    const rejection = expect(pending).rejects.toThrow('Could not answer the Connect origin challenge');
+    const rejection = expect(pending).rejects.toMatchObject({ code: 'browser_handshake_failed' });
     await h.navigated();
     h.emit(challenge);
     h.emit(h.callback());
@@ -195,6 +197,60 @@ describe('browser-delivered embedded login', () => {
     expect(h.client.auth.getSession()).toBeUndefined();
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/exchange');
     expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/claim');
+  });
+
+  it('rejects a matching callback before the iframe handshake instead of waiting for expiry', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: 'https://game.test' });
+    const h = harness({ browserDelivery: true });
+    const pending = h.client.auth.login({ authDelivery: 'browser' });
+    const rejection = expect(pending).rejects.toBeInstanceOf(ConnectBrowserLoginError);
+    await h.navigated();
+    h.emit(h.callback(), { source: {} });
+    h.emit(h.callback(), { origin: 'https://evil.test' });
+    h.emit(h.callback({ intentId: 'other-intent' }));
+    expect(h.frame.closed).toBe(false);
+    h.emit(h.callback());
+    await rejection;
+    await expect(pending).rejects.toMatchObject({ code: 'browser_handshake_required' });
+    expect(requestedPaths(h.requests)).toEqual(['/v1/connect/intents']);
+    expect(h.client.auth.getSession()).toBeUndefined();
+  });
+
+  it.each(['cancelled', 'expired', 'failed'] as const)('reconciles embedded %s against authoritative status without a claim', async (terminalStatus) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: 'https://game.test' });
+    const h = harness({ browserDelivery: true });
+    const pending = h.client.auth.login({ authDelivery: 'browser' });
+    const outcome = terminalStatus === 'failed'
+      ? expect(pending).rejects.toThrow('Embedded Connect login failed.')
+      : expect(pending).resolves.toEqual({ status: terminalStatus });
+    await h.navigated();
+    h.setStatus('requires_user');
+    h.emit({ type: 'superrare-connect:intent-status', intentId, status: terminalStatus });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.frame.closed).toBe(false);
+    expect(h.client.auth.getSession()).toBeUndefined();
+    h.setStatus(terminalStatus);
+    h.emit({ type: 'superrare-connect:intent-status', intentId, status: 'completed' });
+    await outcome;
+    expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/claim');
+    expect(requestedPaths(h.requests)).not.toContain('/v1/connect/auth/exchange');
+  });
+
+  it('rejects a hosted delivery failure from the captured iframe after its handshake', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: 'https://game.test' });
+    const h = harness({ browserDelivery: true });
+    const pending = h.client.auth.login({ authDelivery: 'browser' });
+    const rejection = expect(pending).rejects.toMatchObject({ code: 'browser_login_failed', reason: 'delivery-failed' });
+    await h.navigated();
+    h.emit(challenge);
+    h.emit({ type: 'superrare-connect:browser-login-failed', intentId, reason: 'delivery-failed' });
+    await rejection;
+    h.emit(h.callback());
+    expect(h.client.auth.getSession()).toBeUndefined();
+    expect(requestedPaths(h.requests)).toEqual(['/v1/connect/intents']);
   });
 });
 

@@ -260,7 +260,7 @@ const superrare = createSuperRareClient({
       };
     },
     onUnavailable(error) {
-      status.textContent = `${error.code}: restart explicitly in a new popup or redirect flow.`;
+      status.textContent = `${error.code}: restart explicitly with a fresh popup login.`;
     },
   },
 });
@@ -669,7 +669,7 @@ Under the hood the hosted page reports the auth callback to the opener with a `p
 
 Pass `authDelivery: 'browser'` to `auth.login()` and, when used, `auth.prepareLogin()`. This remains permissionless: there is no domain registration, allowlist, client secret, or required migration. Omitting the option retains existing popup/embed/redirect delivery, claim recovery, and the hosted unverified-origin notice.
 
-In browser mode the hosted login waits for a live handshake with its actual parent iframe or popup opener before showing login UI. The SDK answers only challenges from the exact hosted window, Connect origin, and pending intent. It accepts a callback only after answering that watcher's challenge, then still verifies intent/state and exchanges the one-time code with the original S256 PKCE verifier. A confirmed origin identifies the live requester, not an approved or trustworthy merchant.
+In browser mode the hosted login waits for a live handshake with its actual parent iframe or popup opener before showing login UI. The SDK answers only challenges from the exact hosted window, Connect origin, and pending intent. It accepts a callback only after answering that watcher's challenge, then verifies intent/state and exchanges the one-time code with the original S256 PKCE verifier. The hosted page reports success and closes its popup only after the SDK acknowledges a committed session. A confirmed origin identifies the live requester, not an approved or trustworthy merchant.
 
 **Popup example** (create a `#sign-in` button and `#connect-status` element):
 
@@ -681,8 +681,6 @@ const signIn = document.querySelector('#sign-in');
 const loginStatus = document.querySelector('#connect-status');
 if (signIn === null || loginStatus === null) throw new Error('Missing login elements.');
 
-// Optional: removes intent creation from the click path, but not the handshake.
-await browserLogin.auth.prepareLogin({ authDelivery: 'browser' });
 signIn.addEventListener('click', async () => {
   try {
     const result = await browserLogin.auth.login({ authDelivery: 'browser' });
@@ -691,11 +689,19 @@ signIn.addEventListener('click', async () => {
     loginStatus.textContent = error instanceof Error ? error.message : 'Restart login from this site.';
   }
 });
+
+// Optional: removes intent creation from the click path, but not the handshake.
+// The click handler remains available if preparation fails.
+void browserLogin.auth.prepareLogin({ authDelivery: 'browser' }).catch(() => {
+  loginStatus.textContent = 'Login preparation failed. Select sign in to retry.';
+});
 ```
 
-**Embedded example:** use the `superrare` client and real `iframe.contentWindow` adapter from [Embedded Hosted Login And Checkout](#embedded-hosted-login-and-checkout), replacing its sign-in handler with:
+**Embedded example:** use the `superrare` client and real `iframe.contentWindow` adapter from [Embedded Hosted Login And Checkout](#embedded-hosted-login-and-checkout), including its popup-only `onUnavailable` guidance. Replace its sign-in handler with:
 
 ```ts
+import { ConnectBrowserLoginError } from '@rareprotocol/connect';
+
 document.querySelector('#sign-in')?.addEventListener('click', async () => {
   try {
     const result = await superrare.auth.login({ authDelivery: 'browser' });
@@ -703,7 +709,9 @@ document.querySelector('#sign-in')?.addEventListener('click', async () => {
   } catch (error) {
     status.textContent = error instanceof ConnectEmbedUnavailableError
       ? 'Embedded login is unavailable. Restart explicitly in a fresh browser-delivered popup.'
-      : 'Login could not verify this browser. Restart from this site.';
+      : error instanceof ConnectBrowserLoginError
+        ? `Browser handshake or delivery failed (${error.reason ?? error.code}). Restart from this site.`
+        : 'Login failed. Restart from this site.';
   }
 });
 ```
@@ -713,11 +721,13 @@ Rollout and browser limitations:
 - Deploy browser-delivery support in **both Rare API and hosted Connect before opting clients in**. Creation must echo `data.authDelivery: 'browser'`; an older API that strips the option is rejected before hosted navigation. An incompatible hosted app cannot complete the handshake; it must not be treated as legacy success.
 - The SDK derives `initiatingOrigin` from actual `window.location.origin`. An explicitly supplied parameter or client option must match exactly. HTTPS or HTTP loopback and Web Crypto are required; setting an origin option on a non-browser host cannot manufacture verification.
 - Only `display: 'popup'` and `display: 'embed'` support this option. Redirect login/prepare calls reject with guidance before intent creation. Browser mode never redirects as a fallback.
-- Custom popup adapters must return the actual `window.open` result with callable `postMessage`; embed `messageSource` must be the actual iframe's `contentWindow` with callable `postMessage`. Message-event adapters must preserve `event.source`, not just origin/data. Legacy adapters do not gain a mandatory method, but unsupported browser-mode adapters fail before navigating.
+- Custom popup adapters must return the actual `window.open` result with callable `postMessage`; embed `messageSource` must be the actual iframe's `contentWindow` with callable `postMessage`. Message-event adapters must preserve `event.source`, not just origin/data. Legacy adapters do not gain a mandatory method. Unsupported browser-mode adapters fail immediately after opening, before intent creation or consuming a prepared intent.
 - The SDK replies to `superrare-connect:request-origin-challenge` with `superrare-connect:request-origin-response`, echoing the exact intent ID and nonempty nonce (at most 128 characters) to the Connect origin, never `'*'`. Confirmation is scoped to one active login watcher and is not reusable for another login.
-- There are **no claim requests** on visibility changes, popup closure, embedded completed status, or any other browser-mode path. A lost callback cannot be recovered by claiming, even after hosted login succeeded. Closing before callback delivery returns `cancelled`; a missing handshake/callback expires under the existing timeout semantics. Embedded status still reconciles cancellation/expiry/failure against the API, but a completed status alone cannot authenticate.
+- Browser callbacks include a nonempty `deliveryNonce` of at most 128 characters. After committing the session, before the best-effort profile lookup, the SDK posts `{ type: 'superrare-connect:auth-delivery-result', intentId, deliveryNonce, status: 'authenticated' }` to the captured hosted window at the exact Connect origin. Exchange or commit failure sends `status: 'failed'` instead. Results contain no code or credentials. Hosted Connect owns successful popup closure; the SDK does not close an authenticated browser popup.
+- `ConnectBrowserLoginError` is exported for inspectable failures. A matching callback before this watcher's handshake rejects promptly with `code: 'browser_handshake_required'`; a failed challenge response uses `code: 'browser_handshake_failed'`. A captured hosted window can report `superrare-connect:browser-login-failed` for the active intent without a confirmed handshake. It rejects promptly with `code: 'browser_login_failed'` and `reason: 'requester-unavailable'`, `'handshake-timeout'`, or `'delivery-failed'`. Foreign source, origin, or intent messages are ignored.
+- There are **no claim requests** on visibility changes, popup closure, embedded completed status, or any other browser-mode path. A lost callback cannot be recovered by claiming, even after hosted login succeeded. After observing a closed popup, the SDK allows one additional poll interval of 2 seconds for a queued callback, then returns `cancelled`. A missing handshake/callback otherwise expires at the intent deadline. Embedded status still reconciles cancellation/expiry/failure against the API, but a completed status alone cannot authenticate.
 - Safari suspension, lost opener references, browser policies, provider UI, partitioned-cookie restrictions, and unavailable messaging can prevent completion. `prepareLogin` can save a creation round trip, but even prepared browser popups open blank and install their watcher before hosted navigation; it does not restore legacy Safari claim recovery or guarantee background-page execution. Keep the initiating page alive and restart explicitly with a fresh browser-mode intent after failure. Never retry by silently removing `authDelivery`.
-- Prepared intents are reusable only with matching return path, actual origin, delivery mode, and session generation. `PendingConnectAuth`, `ConnectIntentCreation`, and `ConnectIntent` retain the optional mode; callback pending verification reports `auth_delivery_mismatch` for cross-mode records, including a browser record presented to a legacy redirect callback handler.
+- Prepared intents are reusable only with matching return path, actual origin, delivery mode, and session generation. `PendingConnectAuth` retains the exact opt-in mode. `ConnectIntentCreation` and `ConnectIntent` expose optional string delivery metadata, including unknown future values for legacy callers. Only an exact `'browser'` creation echo authorizes browser opt-in. Callback pending verification reports `auth_delivery_mismatch` for cross-mode records, including a browser record presented to a legacy redirect callback handler.
 
 
 ## Session And User

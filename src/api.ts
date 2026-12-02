@@ -34,7 +34,7 @@ export type ConnectIntentCreation = {
   intentId: string;
   url: string;
   expiresAt: string;
-  authDelivery?: 'browser';
+  authDelivery?: string;
 };
 
 export type ConnectSessionState = {
@@ -88,7 +88,7 @@ const createConnectIntentResponseSchema = z.object({
     intentId: z.string().min(1),
     url: z.string().min(1),
     expiresAt: z.string().min(1),
-    authDelivery: z.literal('browser').optional(),
+    authDelivery: z.string().optional(),
   }),
 });
 
@@ -113,7 +113,7 @@ const connectIntentSchema = z.object({
   type: z.string().min(1),
   status: z.enum(['pending', 'requires_user', 'processing', 'completed', 'failed', 'cancelled', 'expired']),
   initiatingOrigin: z.string().optional(),
-  authDelivery: z.literal('browser').optional(),
+  authDelivery: z.string().optional(),
   returnPath: z.string(),
   expiresAt: z.string().min(1),
   resolvedActionSnapshot: z.object({

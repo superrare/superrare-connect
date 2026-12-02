@@ -7,6 +7,7 @@ import {
   ConnectReturnPathError,
   createSuperRareClient,
 } from '../src/client.js';
+import { ConnectBrowserLoginError } from '../src/index.js';
 import type { TransferActionParams } from '../src/actions-flow-core.js';
 import type {
   ConnectErc1155CheckoutTarget,
@@ -2245,13 +2246,18 @@ describe('browser-delivered popup login', () => {
     nonce: 'fresh-popup-nonce',
   };
   const browserParams = { authDelivery: 'browser' } as const;
+  const browserCallback = { ...authCallbackMessage, deliveryNonce: 'callback-delivery-nonce' };
 
   function harness(input: {
-    echo?: boolean;
+    echo?: string | false;
     unsupportedPopup?: boolean;
     onNavigate?: () => void;
     display?: 'popup' | 'redirect';
     initiatingOrigin?: string;
+    defaultAdapters?: boolean;
+    onExchange?: () => Promise<Response>;
+    onProfile?: () => Promise<Response>;
+    expiresAt?: string;
   } = {}) {
     const emitter = createMessageEmitter();
     const visibility = createVisibilityEmitter();
@@ -2261,33 +2267,46 @@ describe('browser-delivered popup login', () => {
       get closed() { return popup.closed; },
       close: popup.close,
       location: { replace(url: string): void { popup.location.replace(url); input.onNavigate?.(); } },
-      postMessage(message: unknown, targetOrigin: string): void { responses.push({ message, targetOrigin }); },
+      postMessage(message: unknown, targetOrigin: string): void {
+        responses.push({ message, targetOrigin });
+      },
     };
     const requests: Request[] = [];
     const openedUrls: string[] = [];
+    const browserListeners = new Set<(event: unknown) => void>();
+    const open = (url: string): typeof popup | typeof source => {
+      openedUrls.push(url);
+      return input.unsupportedPopup ? popup : source;
+    };
+    if (input.defaultAdapters) {
+      vi.stubGlobal('open', open);
+      vi.stubGlobal('addEventListener', (_type: string, listener: (event: unknown) => void) => { browserListeners.add(listener); });
+      vi.stubGlobal('removeEventListener', (_type: string, listener: (event: unknown) => void) => { browserListeners.delete(listener); });
+    }
     const client = createSuperRareClient({
       apiUrl: 'https://rare-api.test', createState: () => 'state_login', sessionStorage: createMemoryStorage(),
       display: input.display ?? 'popup', initiatingOrigin: input.initiatingOrigin,
-      popup: {
-        open: (url) => { openedUrls.push(url); return input.unsupportedPopup ? popup : source; },
-        messageEvents: emitter.messageEvents, visibilityEvents: visibility.visibilityEvents,
+      popup: input.defaultAdapters ? undefined : {
+        open, messageEvents: emitter.messageEvents, visibilityEvents: visibility.visibilityEvents,
       },
       fetch: async (requestInput, init) => {
         const request = new Request(requestInput, init);
         requests.push(request);
         const path = new URL(request.url).pathname;
-        if (path === '/v1/connect/auth/exchange') return sessionResponse();
-        if (path === '/v1/connect/users/me') return jsonResponse({ error: 'No profile.' }, { status: 503 });
+        if (path === '/v1/connect/auth/exchange') return input.onExchange?.() ?? sessionResponse();
+        if (path === '/v1/connect/users/me') return input.onProfile?.() ?? jsonResponse({ error: 'No profile.' }, { status: 503 });
         if (path === '/v1/connect/auth/claim') return claimIssuedResponse();
         return jsonResponse({ data: {
-          intentId: 'connect_intent_login', expiresAt: futureExpiry(),
+          intentId: 'connect_intent_login', expiresAt: input.expiresAt ?? futureExpiry(),
           url: `${connectOrigin}/login?intentId=connect_intent_login`,
-          ...(input.echo === false ? {} : { authDelivery: 'browser' }),
+          ...(input.echo === false ? {} : { authDelivery: input.echo ?? 'browser' }),
         } });
       },
     });
     const emit = (data: unknown, event: Partial<EmittedMessage> = {}): void => {
-      emitter.emit({ origin: connectOrigin, source, data, ...event });
+      const message = { origin: connectOrigin, source, data, ...event };
+      if (input.defaultAdapters) browserListeners.forEach((listener) => listener(message));
+      else emitter.emit(message);
     };
     return {
       client, popup, source, emitter, visibility, responses, requests, openedUrls, emit,
@@ -2302,10 +2321,9 @@ describe('browser-delivered popup login', () => {
     vi.useFakeTimers();
     vi.stubGlobal('location', { origin: browserOrigin });
     const h = harness({ onNavigate: () => {
-      h.emit(authCallbackMessage);
-      expect(h.paths()).not.toContain('/v1/connect/auth/exchange');
+      expect(h.responses).toEqual([]);
       h.emit(challenge);
-      h.emit(authCallbackMessage);
+      h.emit(browserCallback);
     } });
     if (mode === 'prepared') {
       await h.client.auth.prepareLogin(browserParams);
@@ -2313,6 +2331,7 @@ describe('browser-delivered popup login', () => {
     }
     await expect(h.client.auth.login(browserParams)).resolves.toMatchObject({ status: 'authenticated' });
     expect(h.openedUrls).toEqual(['about:blank']);
+    expect(h.popup.replacedUrls).toHaveLength(1);
     expect(h.paths().filter((path) => path === '/v1/connect/intents')).toHaveLength(1);
     const creation = h.requests.find((request) => new URL(request.url).pathname === '/v1/connect/intents');
     const exchange = h.requests.find((request) => new URL(request.url).pathname === '/v1/connect/auth/exchange');
@@ -2327,11 +2346,199 @@ describe('browser-delivered popup login', () => {
     expect(await s256(exchanged.codeVerifier)).toBe(created.pkce.codeChallenge);
     expect(h.responses).toEqual([{ message: {
       type: 'superrare-connect:request-origin-response', intentId: challenge.intentId, nonce: challenge.nonce,
+    }, targetOrigin: connectOrigin }, { message: {
+      type: 'superrare-connect:auth-delivery-result', intentId: challenge.intentId,
+      deliveryNonce: browserCallback.deliveryNonce, status: 'authenticated',
     }, targetOrigin: connectOrigin }]);
     expect(h.client.auth.getSession()?.sessionId).toBe('connect_session_login');
-    expect(h.emitter.listenerCount()).toBe(0);
-    expect(h.visibility.listenerCount()).toBe(0);
+    expect(h.popup.closed).toBe(false);
     expect(h.paths()).not.toContain('/v1/connect/auth/claim');
+  });
+
+  it('authenticates through the default window.open and event.source adapters', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    const h = harness({ defaultAdapters: true, onNavigate: () => {
+      h.emit(challenge, { source: {} });
+      h.emit(browserCallback, { source: {} });
+      expect(h.responses).toEqual([]);
+      h.emit(challenge);
+      h.emit(browserCallback);
+    } });
+    await expect(h.client.auth.login(browserParams)).resolves.toMatchObject({ status: 'authenticated' });
+    expect(h.openedUrls).toEqual(['about:blank']);
+    expect(h.popup.replacedUrls).toHaveLength(1);
+    expect(h.responses.at(-1)).toEqual({ message: {
+      type: 'superrare-connect:auth-delivery-result', intentId: challenge.intentId,
+      deliveryNonce: browserCallback.deliveryNonce, status: 'authenticated',
+    }, targetOrigin: connectOrigin });
+    expect(h.popup.closed).toBe(false);
+  });
+
+  it('acknowledges only a committed session before starting the profile lookup and leaves closing to hosted Connect', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    let releaseExchange: (response: Response) => void = () => {};
+    let releaseProfile: (response: Response) => void = () => {};
+    const h = harness({
+      onExchange: () => new Promise<Response>((resolve) => { releaseExchange = resolve; }),
+      onProfile: () => {
+        expect(h.client.auth.getSession()?.sessionId).toBe('connect_session_login');
+        expect(h.responses.at(-1)).toEqual({ message: {
+          type: 'superrare-connect:auth-delivery-result', intentId: challenge.intentId,
+          deliveryNonce: browserCallback.deliveryNonce, status: 'authenticated',
+        }, targetOrigin: connectOrigin });
+        return new Promise<Response>((resolve) => { releaseProfile = resolve; });
+      },
+    });
+    const pending = h.client.auth.login(browserParams);
+    await h.navigated();
+    h.emit(challenge);
+    h.emit(browserCallback);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.responses.map((response) => response.message)).toEqual([{
+      type: 'superrare-connect:request-origin-response', intentId: challenge.intentId, nonce: challenge.nonce,
+    }]);
+    expect(h.client.auth.getSession()).toBeUndefined();
+    releaseExchange(sessionResponse());
+    await vi.waitFor(() => { expect(h.paths()).toContain('/v1/connect/users/me'); });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.popup.closed).toBe(false);
+    releaseProfile(jsonResponse({ error: 'No profile.' }, { status: 503 }));
+    await expect(pending).resolves.toMatchObject({ status: 'authenticated' });
+    expect(h.popup.closed).toBe(false);
+  });
+
+  it.each(['exchange rejection', 'abandoned commit'] as const)('reports failed delivery rather than authenticated after %s', async (failure) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    let releaseExchange: () => void = () => {};
+    const h = harness({ onExchange: async () => {
+      await new Promise<void>((resolve) => { releaseExchange = resolve; });
+      if (failure === 'exchange rejection') throw new Error('Exchange unavailable.');
+      return sessionResponse();
+    } });
+    const pending = h.client.auth.login(browserParams);
+    const outcome = failure === 'exchange rejection'
+      ? expect(pending).rejects.toThrow('Exchange unavailable.')
+      : expect(pending).resolves.toEqual({ status: 'cancelled' });
+    await h.navigated();
+    h.emit(challenge);
+    h.emit(browserCallback);
+    await vi.advanceTimersByTimeAsync(0);
+    if (failure === 'abandoned commit') await h.client.auth.logout();
+    releaseExchange();
+    await outcome;
+    expect(h.responses.at(-1)).toEqual({ message: {
+      type: 'superrare-connect:auth-delivery-result', intentId: challenge.intentId,
+      deliveryNonce: browserCallback.deliveryNonce, status: 'failed',
+    }, targetOrigin: connectOrigin });
+    expect(h.client.auth.getSession()).toBeUndefined();
+    expect(h.paths()).not.toContain('/v1/connect/users/me');
+  });
+
+  it('rejects a hosted terminal failure promptly without a handshake and ignores foreign controls', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    const h = harness();
+    const pending = h.client.auth.login(browserParams);
+    const rejection = expect(pending).rejects.toBeInstanceOf(ConnectBrowserLoginError);
+    await h.navigated();
+    const failure = { type: 'superrare-connect:browser-login-failed', intentId: challenge.intentId, reason: 'handshake-timeout' };
+    h.emit(failure, { source: {} });
+    h.emit(failure, { origin: 'https://evil.test' });
+    h.emit({ ...failure, intentId: 'another-intent' });
+    h.emit({ ...failure, reason: 'unknown' });
+    expect(h.popup.closed).toBe(false);
+    h.emit(failure);
+    await rejection;
+    await expect(pending).rejects.toMatchObject({ code: 'browser_login_failed', reason: 'handshake-timeout' });
+    h.emit(challenge);
+    h.emit(browserCallback);
+    expect(h.client.auth.getSession()).toBeUndefined();
+    expect(h.paths()).toEqual(['/v1/connect/intents']);
+  });
+
+  it('abandons an in-flight exchange when the captured hosted window reports terminal failure', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    let releaseExchange: (response: Response) => void = () => {};
+    const h = harness({ onExchange: () => new Promise<Response>((resolve) => { releaseExchange = resolve; }) });
+    const pending = h.client.auth.login(browserParams);
+    const rejection = expect(pending).rejects.toMatchObject({ code: 'browser_login_failed', reason: 'requester-unavailable' });
+    await h.navigated();
+    h.emit(challenge);
+    h.emit(browserCallback);
+    await vi.advanceTimersByTimeAsync(0);
+    h.emit({ type: 'superrare-connect:browser-login-failed', intentId: challenge.intentId, reason: 'requester-unavailable' });
+    await rejection;
+    releaseExchange(sessionResponse());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.client.auth.getSession()).toBeUndefined();
+    expect(h.paths()).not.toContain('/v1/connect/users/me');
+    expect(h.responses.at(-1)).toEqual({ message: {
+      type: 'superrare-connect:auth-delivery-result', intentId: challenge.intentId,
+      deliveryNonce: browserCallback.deliveryNonce, status: 'failed',
+    }, targetOrigin: connectOrigin });
+  });
+
+  it('ignores malformed browser delivery nonces before exchanging a valid delivery', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    const h = harness();
+    const pending = h.client.auth.login(browserParams);
+    await h.navigated();
+    h.emit(challenge);
+    h.emit(authCallbackMessage);
+    h.emit({ ...browserCallback, deliveryNonce: '' });
+    h.emit({ ...browserCallback, deliveryNonce: 'x'.repeat(129) });
+    expect(h.paths()).not.toContain('/v1/connect/auth/exchange');
+    h.emit(browserCallback);
+    await expect(pending).resolves.toMatchObject({ status: 'authenticated' });
+  });
+
+  it('accepts a queued callback during the single closed-popup grace interval without claiming', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    const h = harness();
+    const pending = h.client.auth.login(browserParams);
+    await h.navigated();
+    h.emit(challenge);
+    h.popup.close();
+    await vi.advanceTimersByTimeAsync(2000);
+    h.emit(browserCallback);
+    await expect(pending).resolves.toMatchObject({ status: 'authenticated' });
+    expect(h.paths()).not.toContain('/v1/connect/auth/claim');
+  });
+
+  it('expires a browser login at the intent deadline without claiming', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    const h = harness({ expiresAt: new Date(Date.now() + 4000).toISOString() });
+    const pending = h.client.auth.login(browserParams);
+    await h.navigated();
+    h.visibility.emit(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.popup.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(pending).resolves.toEqual({ status: 'expired' });
+    h.emit(challenge);
+    h.emit(browserCallback);
+    expect(h.client.auth.getSession()).toBeUndefined();
+    expect(h.paths()).toEqual(['/v1/connect/intents']);
+  });
+
+  it.each([browserOrigin, 'http://localhost:3000', 'http://127.0.0.1:3000', 'http://[::1]:3000'])('accepts an exact initiatingOrigin at %s', async (origin) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin });
+    const h = harness({ initiatingOrigin: origin, onNavigate: () => {
+      h.emit(challenge);
+      h.emit(browserCallback);
+    } });
+    await expect(h.client.auth.login({ ...browserParams, initiatingOrigin: origin })).resolves.toMatchObject({ status: 'authenticated' });
+    const creation = h.requests.find((request) => new URL(request.url).pathname === '/v1/connect/intents');
+    if (creation === undefined) throw new Error('Missing creation request.');
+    expect(await creation.json()).toMatchObject({ initiatingOrigin: origin, authDelivery: 'browser' });
   });
 
   it('binds both challenge and callback to the exact popup, origin, and intent', async () => {
@@ -2344,16 +2551,15 @@ describe('browser-delivered popup login', () => {
     h.emit(challenge, { origin: 'https://evil.test' });
     h.emit({ ...challenge, intentId: 'other-intent' });
     h.emit({ ...challenge, nonce: 'x'.repeat(129) });
-    h.emit(authCallbackMessage);
     expect(h.responses).toEqual([]);
     expect(h.paths()).not.toContain('/v1/connect/auth/exchange');
     h.emit(challenge);
-    h.emit(authCallbackMessage, { source: {} });
-    h.emit(authCallbackMessage, { source: undefined });
-    h.emit(authCallbackMessage, { origin: 'https://evil.test' });
-    h.emit({ ...authCallbackMessage, intentId: 'other-intent' });
+    h.emit(browserCallback, { source: {} });
+    h.emit(browserCallback, { source: undefined });
+    h.emit(browserCallback, { origin: 'https://evil.test' });
+    h.emit({ ...browserCallback, intentId: 'other-intent' });
     expect(h.paths()).not.toContain('/v1/connect/auth/exchange');
-    h.emit(authCallbackMessage);
+    h.emit(browserCallback);
     await expect(pending).resolves.toMatchObject({ status: 'authenticated' });
   });
 
@@ -2364,19 +2570,15 @@ describe('browser-delivered popup login', () => {
     const first = h.client.auth.login(browserParams);
     await h.navigated();
     h.emit(challenge);
-    h.emit(authCallbackMessage);
+    h.emit(browserCallback);
     await first;
     const second = h.client.auth.login(browserParams);
+    const rejection = expect(second).rejects.toBeInstanceOf(ConnectBrowserLoginError);
     await vi.waitFor(() => { expect(h.popup.replacedUrls).toHaveLength(2); });
-    h.emit(authCallbackMessage);
+    h.emit(browserCallback);
+    await rejection;
+    await expect(second).rejects.toMatchObject({ code: 'browser_handshake_required' });
     expect(h.paths().filter((path) => path === '/v1/connect/auth/exchange')).toHaveLength(1);
-    h.emit({ ...challenge, nonce: 'second-watcher-nonce' });
-    h.emit(authCallbackMessage);
-    await expect(second).resolves.toMatchObject({ status: 'authenticated' });
-    expect(h.responses.map((response) => response.message)).toEqual([
-      { type: 'superrare-connect:request-origin-response', intentId: challenge.intentId, nonce: challenge.nonce },
-      { type: 'superrare-connect:request-origin-response', intentId: challenge.intentId, nonce: 'second-watcher-nonce' },
-    ]);
   });
 
   it('still rejects a mismatched callback state after the handshake', async () => {
@@ -2387,7 +2589,7 @@ describe('browser-delivered popup login', () => {
     const rejection = expect(pending).rejects.toMatchObject({ code: 'state_mismatch' });
     await h.navigated();
     h.emit(challenge);
-    h.emit({ ...authCallbackMessage, state: 'other-state' });
+    h.emit({ ...browserCallback, state: 'other-state' });
     await rejection;
     expect(h.paths()).not.toContain('/v1/connect/auth/exchange');
     expect(h.client.auth.getSession()).toBeUndefined();
@@ -2401,12 +2603,13 @@ describe('browser-delivered popup login', () => {
     await h.navigated();
     h.visibility.emit(true);
     h.popup.close();
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(4000);
     await expect(pending).resolves.toEqual({ status: 'cancelled' });
+    h.emit(challenge);
+    h.emit(browserCallback);
     expect(h.paths()).not.toContain('/v1/connect/auth/claim');
     expect(h.paths()).not.toContain('/v1/connect/auth/exchange');
     expect(h.client.auth.getSession()).toBeUndefined();
-    expect(h.emitter.listenerCount()).toBe(0);
   });
 
   it.each(['login', 'prepareLogin'] as const)('rejects an old API without a mode echo before %s can navigate', async (operation) => {
@@ -2427,7 +2630,22 @@ describe('browser-delivered popup login', () => {
     await expect(h.client.auth.login(browserParams)).rejects.toThrow('callable postMessage');
     expect(h.popup.replacedUrls).toEqual([]);
     expect(h.popup.closed).toBe(true);
+    expect(h.requests).toEqual([]);
     expect(h.paths()).not.toContain('/v1/connect/auth/claim');
+  });
+
+  it('does not consume a prepared browser intent when the opened window lacks postMessage', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { origin: browserOrigin });
+    const options = { unsupportedPopup: true, onNavigate: () => { h.emit(challenge); h.emit(browserCallback); } };
+    const h = harness(options);
+    await h.client.auth.prepareLogin(browserParams);
+    await expect(h.client.auth.login(browserParams)).rejects.toThrow('callable postMessage');
+    expect(h.popup.closed).toBe(true);
+    h.popup.closed = false;
+    options.unsupportedPopup = false;
+    await expect(h.client.auth.login(browserParams)).resolves.toMatchObject({ status: 'authenticated' });
+    expect(h.paths().filter((path) => path === '/v1/connect/intents')).toHaveLength(1);
   });
 
   it.each(['login', 'prepareLogin'] as const)('rejects redirect display for %s before creating an intent', async (operation) => {
@@ -2478,7 +2696,7 @@ describe('browser-delivered popup login', () => {
     await h.navigated();
     expect(h.paths().filter((path) => path === '/v1/connect/intents')).toHaveLength(2);
     if (direction === 'legacy to browser') h.emit(challenge);
-    h.emit(authCallbackMessage);
+    h.emit(direction === 'legacy to browser' ? browserCallback : authCallbackMessage);
     await expect(pending).resolves.toMatchObject({ status: 'authenticated' });
   });
 
@@ -2490,7 +2708,7 @@ describe('browser-delivered popup login', () => {
     await expect(h.client.auth.login()).rejects.toThrow('different auth delivery mode');
     await h.navigated();
     h.emit(challenge);
-    h.emit(authCallbackMessage);
+    h.emit(browserCallback);
     await expect(pending).resolves.toMatchObject({ status: 'authenticated' });
     expect(h.openedUrls).toHaveLength(1);
   });

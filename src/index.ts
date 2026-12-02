@@ -2,6 +2,7 @@ export {
   ConnectActionValidationError,
   ConnectAuthCallbackError,
   ConnectAuthPendingError,
+  ConnectBrowserLoginError,
   ConnectPopupBlockedError,
   ConnectReturnPathError,
   ConnectSessionRequiredError,

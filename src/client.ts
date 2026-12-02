@@ -88,6 +88,7 @@ import {
   hasConnectPostMessage,
   parseConnectRequestOriginChallenge,
   parseConnectAuthCallbackMessage,
+  parseConnectBrowserLoginFailure,
   resolveConnectHostedUrl,
   type ConnectPopupLoginResult,
 } from './popup-login-core.js';
@@ -391,6 +392,16 @@ export class ConnectAuthCallbackError extends Error {
     super(`Invalid Connect auth callback: ${code}`);
     this.name = 'ConnectAuthCallbackError';
     this.code = code;
+  }
+}
+
+export class ConnectBrowserLoginError extends Error {
+  constructor(
+    readonly code: 'browser_handshake_required' | 'browser_handshake_failed' | 'browser_login_failed',
+    readonly reason?: 'requester-unavailable' | 'handshake-timeout' | 'delivery-failed',
+  ) {
+    super(`Connect browser login failed: ${reason ?? code}. Restart login from this site; browser delivery cannot fall back to claims.`);
+    this.name = 'ConnectBrowserLoginError';
   }
 }
 
@@ -990,17 +1001,32 @@ export function createSuperRareClient(
     return new Promise<ConnectPopupLoginResult>((resolve, reject) => {
       let answeredOriginChallenge = false;
       let settled = false;
-      // The hosted page closes itself right after posting the callback, so the
-      // close-watcher stands down once an exchange is in flight. The
-      // completion deadline then bounds the exchange — but only until the
-      // session is committed (`committed`), after which the login has already
-      // succeeded and the profile lookup is on its own request timeout.
+      // Once an exchange starts, only its completion deadline applies until
+      // commit. The profile lookup cannot undo a committed login.
       let exchanging = false;
       let committed = false;
       let completionDeadline = 0;
       // A claim in flight: the close-watcher waits for its answer rather than
       // reporting a cancel for a login that may just have completed.
       let claiming = false;
+      let closedObservedAt: number | undefined;
+      let deliveryNonce: string | undefined;
+      let deliveryResultSent = false;
+      const sendDeliveryResult = (status: 'authenticated' | 'failed'): void => {
+        if (deliveryNonce === undefined || deliveryResultSent || !hasConnectPostMessage(expectedSource)) return;
+        deliveryResultSent = true;
+        try {
+          expectedSource.postMessage({
+            type: 'superrare-connect:auth-delivery-result',
+            intentId: input.pendingAuth.intentId,
+            deliveryNonce,
+            status,
+          }, input.connectOrigin);
+        } catch {
+          // A lost result cannot undo a committed session. Hosted delivery
+          // times out and asks the user to restart from the requesting site.
+        }
+      };
       let unsubscribe: () => void = () => {};
       let unsubscribeVisibility: () => void = () => {};
       // Cleanup is best-effort: an integrator-supplied window or emitter may
@@ -1012,7 +1038,7 @@ export function createSuperRareClient(
         try {
           unsubscribe();
           unsubscribeVisibility();
-          if (embedOptions === undefined && !isPopupClosed(input.popup)) input.popup.close();
+          if (embedOptions === undefined && !(browserDelivery && committed) && !isPopupClosed(input.popup)) input.popup.close();
         } catch {
           // The window/emitter is already gone; nothing left to release.
         }
@@ -1022,7 +1048,7 @@ export function createSuperRareClient(
       // One exchange per login, whichever delivery arrives first: the posted
       // callback or a claim. A code the other path minted afterwards is
       // simply never used (it expires with the intent).
-      const startExchange = (params: ConnectAuthCallbackParams): void => {
+      const startExchange = (params: ConnectAuthCallbackParams, callbackDeliveryNonce?: string): void => {
         // Verified against this login's own record, so storage-disabled
         // clients cannot be confused by an unrelated pending record.
         const verification = verifyConnectAuthCallbackAgainstPending({
@@ -1040,6 +1066,7 @@ export function createSuperRareClient(
         // A code in hand is exchanged regardless of the client clock: the
         // server is the authority on expiry and returns 410 for a spent
         // intent. The client deadline only closes an abandoned popup.
+        deliveryNonce = callbackDeliveryNonce;
         exchanging = true;
         completionDeadline = Date.now() + POPUP_LOGIN_COMPLETION_TIMEOUT_MS;
         completePopupLogin({
@@ -1048,14 +1075,17 @@ export function createSuperRareClient(
           isAbandoned: () => settled,
           onCommitted: () => {
             committed = true;
+            sendDeliveryResult('authenticated');
           },
         }).then(
           (result) => {
+            if (result.status !== 'authenticated') sendDeliveryResult('failed');
             settle(() => {
               resolve(result);
             });
           },
           (error: unknown) => {
+            sendDeliveryResult('failed');
             settle(() => {
               reject(toRejectionError(error));
             });
@@ -1152,9 +1182,15 @@ export function createSuperRareClient(
         }
       };
       unsubscribe = input.messageEvents.subscribe((event) => {
-        if (settled || exchanging) return;
+        if (settled || committed) return;
         if (browserDelivery) {
           if (event.source !== expectedSource || event.origin !== input.connectOrigin) return;
+          const failure = parseConnectBrowserLoginFailure(event.data, input.pendingAuth.intentId);
+          if (failure !== undefined) {
+            settle(() => reject(new ConnectBrowserLoginError('browser_login_failed', failure.reason)));
+            return;
+          }
+          if (exchanging) return;
           const challenge = parseConnectRequestOriginChallenge({
             ...event,
             source: event.source,
@@ -1171,11 +1207,12 @@ export function createSuperRareClient(
               }, input.connectOrigin);
               answeredOriginChallenge = true;
             } catch {
-              settle(() => reject(new Error('Could not answer the Connect origin challenge. Restart login from this site; browser delivery cannot fall back to claims.')));
+              settle(() => reject(new ConnectBrowserLoginError('browser_handshake_failed')));
             }
             return;
           }
         }
+        if (exchanging) return;
         if (embedOptions !== undefined) {
           if (event.source !== embeddedMessageSources.get(input.popup)) return;
           const embedded = parseConnectEmbedMessage({
@@ -1196,15 +1233,19 @@ export function createSuperRareClient(
             return;
           }
         }
-        if (browserDelivery && !answeredOriginChallenge) return;
         const parsed = parseConnectAuthCallbackMessage({
           data: event.data,
           origin: event.origin,
           expectedOrigin: input.connectOrigin,
+          browserDelivery,
         });
         // Another intent's callback must not complete this login.
         if (!parsed.ok || parsed.params.intentId !== input.pendingAuth.intentId) return;
-        startExchange(parsed.params);
+        if (browserDelivery && !answeredOriginChallenge) {
+          settle(() => reject(new ConnectBrowserLoginError('browser_handshake_required')));
+          return;
+        }
+        startExchange(parsed.params, parsed.deliveryNonce);
       });
       if (settled) unsubscribe();
 
@@ -1221,6 +1262,7 @@ export function createSuperRareClient(
             // The window is gone by design; the deadline applies only until
             // the session is committed — after that the login has won.
             if (!committed && Date.now() >= completionDeadline) {
+              sendDeliveryResult('failed');
               settle(() => {
                 reject(new Error('Timed out completing the Connect login.'));
               });
@@ -1231,9 +1273,12 @@ export function createSuperRareClient(
           }
 
           if (isPopupClosed(input.popup)) {
-            // The hosted page closes itself once it has posted the callback:
-            // a closed window is where a missed callback is most likely, so
-            // it is a cancel only once Rare API confirms nothing completed.
+            // Browser delivery allows one extra poll interval for a callback
+            // already queued when the opener observes the closed popup.
+            if (browserDelivery) {
+              closedObservedAt ??= Date.now();
+              if (Date.now() - closedObservedAt < POPUP_POLL_INTERVAL_MS) continue;
+            }
             if (!browserDelivery && !claiming) await claimCompletedLogin();
             if (settled || exchanging || claiming) continue;
 
@@ -1257,10 +1302,7 @@ export function createSuperRareClient(
   const runPopupLogin = async (
     params: ConnectAuthLoginParams,
   ): Promise<ConnectPopupLoginResult> => {
-    const prepared = takePreparedLogin(params);
-    sessionCommitGeneration += 1;
-    const operationGeneration = sessionCommitGeneration;
-    popupLoginReplacementGeneration = sessionLifecycle.getReplacementGeneration();
+    let prepared = params.authDelivery === 'browser' ? undefined : takePreparedLogin(params);
     if (hostedMessageEvents === undefined) {
       // Without a message source the hosted page's callback could never be
       // received, so the login could never complete — refuse before opening
@@ -1284,6 +1326,17 @@ export function createSuperRareClient(
     if (popup === null) {
       throw new ConnectPopupBlockedError();
     }
+    if (params.authDelivery === 'browser') {
+      const source = embedOptions === undefined ? popup : embeddedMessageSources.get(popup);
+      if (!hasConnectPostMessage(source)) {
+        try { popup.close(); } catch { /* Preserve the capability error. */ }
+        throw new Error('Browser auth delivery requires the actual hosted window with callable postMessage; use iframe.contentWindow or the window.open result.');
+      }
+      prepared = takePreparedLogin(params);
+    }
+    sessionCommitGeneration += 1;
+    const operationGeneration = sessionCommitGeneration;
+    popupLoginReplacementGeneration = sessionLifecycle.getReplacementGeneration();
 
     if (prepared !== undefined) {
       let completion: Promise<ConnectPopupLoginResult> | undefined;

@@ -20,6 +20,22 @@ const connectAuthCallbackMessageSchema = z.object({
   code: z.string().min(1),
 });
 
+const browserAuthCallbackMessageSchema = connectAuthCallbackMessageSchema.extend({
+  deliveryNonce: z.string().min(1).max(128),
+});
+
+const browserLoginFailedSchema = z.object({
+  type: z.literal('superrare-connect:browser-login-failed'),
+  intentId: z.string().min(1),
+  reason: z.enum(['requester-unavailable', 'handshake-timeout', 'delivery-failed']),
+});
+
+export function parseConnectBrowserLoginFailure(data: unknown, intentId: string):
+  z.infer<typeof browserLoginFailedSchema> | undefined {
+  const parsed = browserLoginFailedSchema.safeParse(data);
+  return parsed.success && parsed.data.intentId === intentId ? parsed.data : undefined;
+}
+
 const connectRequestOriginChallengeSchema = z.object({
   type: z.literal('superrare-connect:request-origin-challenge'),
   intentId: z.string().min(1),
@@ -60,7 +76,7 @@ export function hasConnectPostMessage(value: unknown): value is {
 }
 
 export type ConnectAuthCallbackMessageParseResult =
-  | { ok: true; params: ConnectAuthCallbackParams }
+  | { ok: true; params: ConnectAuthCallbackParams; deliveryNonce?: string }
   | { ok: false; error: 'origin_mismatch' | 'not_auth_callback' | 'malformed_message' };
 
 /**
@@ -73,6 +89,7 @@ export function parseConnectAuthCallbackMessage(input: {
   data: unknown;
   origin: string;
   expectedOrigin: string;
+  browserDelivery?: boolean;
 }): ConnectAuthCallbackMessageParseResult {
   if (!isAuthCallbackShaped(input.data)) {
     return { ok: false, error: 'not_auth_callback' };
@@ -82,7 +99,9 @@ export function parseConnectAuthCallbackMessage(input: {
     return { ok: false, error: 'origin_mismatch' };
   }
 
-  const result = connectAuthCallbackMessageSchema.safeParse(input.data);
+  const result = input.browserDelivery
+    ? browserAuthCallbackMessageSchema.safeParse(input.data)
+    : connectAuthCallbackMessageSchema.safeParse(input.data);
   if (!result.success) {
     return { ok: false, error: 'malformed_message' };
   }
@@ -94,6 +113,8 @@ export function parseConnectAuthCallbackMessage(input: {
       state: result.data.state,
       code: result.data.code,
     },
+    ...('deliveryNonce' in result.data && typeof result.data.deliveryNonce === 'string'
+      ? { deliveryNonce: result.data.deliveryNonce } : {}),
   };
 }
 
