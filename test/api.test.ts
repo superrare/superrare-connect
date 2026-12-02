@@ -235,6 +235,31 @@ describe('Connect API client', () => {
     });
   });
 
+  it('accepts unknown delivery metadata for legacy creation and status but not as browser opt-in support', async () => {
+    const creation = {
+      intentId: 'future-delivery-intent',
+      url: 'https://connect.superrare.test/login?intentId=future-delivery-intent',
+      expiresAt: '2030-01-01T00:00:00.000Z',
+      authDelivery: 'future-mode',
+    };
+    const fetchImplementation: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      return jsonResponse({ data: request.method === 'GET'
+        ? { ...creation, type: 'login', status: 'requires_user', returnPath: '/' }
+        : creation });
+    };
+    const request = { action: { type: 'login' }, returnPath: '/', state: 'state_123' } as const;
+    await expect(createConnectLoginIntent({ fetch: fetchImplementation, request })).resolves.toMatchObject({
+      authDelivery: 'future-mode',
+    });
+    await expect(getConnectIntent({ fetch: fetchImplementation, intentId: creation.intentId })).resolves.toMatchObject({
+      authDelivery: 'future-mode', status: 'requires_user',
+    });
+    await expect(createConnectLoginIntent({
+      fetch: fetchImplementation, request: { ...request, authDelivery: 'browser' },
+    })).rejects.toThrow('does not support browser auth delivery');
+  });
+
   it('creates checkout intents through the generic intent client', async () => {
     const fetchImplementation = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const request = input instanceof Request ? input : new Request(input, init);
