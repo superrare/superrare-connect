@@ -210,7 +210,22 @@ export type ConnectCartCheckoutTarget = {
   items: ConnectCartCheckoutItem[];
 };
 
-export type ConnectCheckoutTarget = ConnectErc1155CheckoutTarget | ConnectCartCheckoutTarget;
+const leaseValue = z.string().regex(/^(0|[1-9][0-9]{0,77})$/);
+
+export const domainCheckoutTargetSchema = z.object({
+  kind: z.literal('domain'),
+  chainId: z.literal(11155111),
+  operation: z.enum(['register', 'renew']),
+  label: z.string().regex(/^(?!xn--)[a-z0-9][a-z0-9-]{1,47}[a-z0-9]$/),
+  terms: z.number().int().min(1).max(3),
+  recipient: z.string().regex(/^0x(?!0{40}$)[a-fA-F0-9]{40}$/),
+  generation: leaseValue,
+  expiry: leaseValue,
+  expectedPaymentAmount: z.string().regex(/^[1-9][0-9]{0,77}$/),
+});
+
+export type ConnectDomainCheckoutTarget = z.infer<typeof domainCheckoutTargetSchema>;
+export type ConnectCheckoutTarget = ConnectErc1155CheckoutTarget | ConnectCartCheckoutTarget | ConnectDomainCheckoutTarget;
 
 export type ConnectLiquidEditionTarget = {
   kind: 'liquid-edition';

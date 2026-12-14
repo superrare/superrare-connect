@@ -163,6 +163,7 @@ export type ConnectActionValidationErrorCode =
   | 'invalid_max_slippage_bps'
   | 'invalid_chain_id'
   | 'invalid_cart_items'
+  | 'invalid_domain_checkout'
   | 'invalid_listing_digest'
   | 'invalid_quantity';
 

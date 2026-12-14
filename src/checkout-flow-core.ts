@@ -1,3 +1,4 @@
+import { domainCheckoutTargetSchema } from './auth-flow-core.js';
 import type { ConnectActionValidationErrorCode } from './actions-flow-core.js';
 import type {
   ConnectCartCheckoutItem,
@@ -49,6 +50,12 @@ export function buildConnectCheckoutIntentRequest(
   const targetResult = buildCheckoutTarget(input.target);
   if (!targetResult.ok) return targetResult;
 
+  if (targetResult.target.kind === 'domain' && input.payment !== undefined &&
+      input.payment.method !== 'wallet') {
+    return { ok: false, error: 'invalid_domain_checkout', message: 'Domains require wallet payment with the quoted recipient.' };
+  }
+
+  const payment = targetResult.target.kind === 'domain' ? { method: 'wallet' } satisfies ConnectIntentPayment : input.payment;
   return {
     ok: true,
     request: {
@@ -59,7 +66,7 @@ export function buildConnectCheckoutIntentRequest(
       returnPath: returnPathResult.returnPath,
       state: input.state,
       ...(input.initiatingOrigin === undefined ? {} : { initiatingOrigin: input.initiatingOrigin }),
-      ...(input.payment === undefined ? {} : { payment: input.payment }),
+      ...(payment === undefined ? {} : { payment }),
     },
   };
 }
@@ -68,6 +75,12 @@ function buildCheckoutTarget(target: ConnectCheckoutTarget): CheckoutTargetBuild
   switch (target.kind) {
     case 'erc1155-checkout':
       return { ok: true, target };
+    case 'domain': {
+      const parsed = domainCheckoutTargetSchema.safeParse(target);
+      return parsed.success
+        ? { ok: true, target: parsed.data }
+        : { ok: false, error: 'invalid_domain_checkout', message: 'Provide a current Sepolia domain quote.' };
+    }
     case 'cart':
       return buildCartCheckoutTarget(target);
   }

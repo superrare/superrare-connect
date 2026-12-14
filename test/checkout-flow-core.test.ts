@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildConnectCheckoutIntentRequest } from '../src/checkout-flow-core.js';
-import type { ConnectCartCheckoutTarget, ConnectErc1155CheckoutTarget } from '../src/auth-flow-core.js';
+import type { ConnectDomainCheckoutTarget, ConnectCartCheckoutTarget, ConnectErc1155CheckoutTarget } from '../src/auth-flow-core.js';
 
 const checkoutTarget: ConnectErc1155CheckoutTarget = {
   kind: 'erc1155-checkout',
@@ -141,5 +141,24 @@ describe('buildConnectCheckoutIntentRequest', () => {
       target: { ...cartTarget, items },
       state: 'state_cart',
     })).toMatchObject({ ok: true, request: { action: { target: { items } } } });
+  });
+});
+
+describe('domain checkout', () => {
+  const target: ConnectDomainCheckoutTarget = {
+    kind: 'domain', chainId: 11155111, label: 'glade', terms: 2, operation: 'renew',
+    recipient: '0x1111111111111111111111111111111111111111',
+    generation: '1', expiry: '1900000000', expectedPaymentAmount: '500000',
+  };
+  it('binds the quoted lease and requests wallet checkout', () => {
+    expect(buildConnectCheckoutIntentRequest({ target, state: 'domain' })).toMatchObject({
+      ok: true, request: { action: { type: 'checkout', target }, payment: { method: 'wallet' } },
+    });
+  });
+  it('rejects invalid quotes and card checkout', () => {
+    for (const change of [{ terms: 0 }, { label: 'xn--bad' }, { expiry: '-1' }, { expectedPaymentAmount: '0' }]) {
+      expect(buildConnectCheckoutIntentRequest({ target: { ...target, ...change }, state: 'domain' }).ok).toBe(false);
+    }
+    expect(buildConnectCheckoutIntentRequest({ target, state: 'domain', payment: { method: 'card' } }).ok).toBe(false);
   });
 });

@@ -957,3 +957,20 @@ npm publish ./rareprotocol-connect-0.12.0.tgz --access public --tag latest
 ```
 
 Only the final command publishes to npm and updates `latest`. Creating or merging a GitHub release PR, or creating a GitHub release, does not publish the package to npm. Publishing requires npm credentials authorized for `@rareprotocol/connect` and any required two-factor authentication.
+
+### Sepolia domain checkout
+
+Pass the current Rare API quote for the selected term count to `checkout.start`.
+Connect confirms the recipient, handles wallet payment in Sepolia USDC and reports the Cart order through `onIntentSettled`.
+
+```ts
+await client.checkout.start({
+  target: {
+    kind: 'domain', chainId: 11155111, operation: quote.operation,
+    label: quote.label, terms: quote.terms, recipient: quote.recipient,
+    expectedPaymentAmount: quote.paymentAmount, generation: quote.generation, expiry: quote.expiry,
+  },
+})
+```
+
+Use `register` or `renew` and request a fresh quote when the lease changes. Keep the intent ID to check completion after a reload.

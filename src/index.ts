@@ -65,6 +65,7 @@ export {
   type ConnectCancelOfferTerms,
   type ConnectCartCheckoutItem,
   type ConnectCartCheckoutTarget,
+  type ConnectDomainCheckoutTarget,
   type ConnectChainId,
   type ConnectCheckoutTarget,
   type ConnectErc1155CheckoutListingItem,
