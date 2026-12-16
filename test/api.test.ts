@@ -304,6 +304,28 @@ describe('Connect API client', () => {
     });
   });
 
+  it('keeps the confirmed order of a completed Cart checkout', async () => {
+    const orderId = `0x${'c'.repeat(64)}`;
+    const fetchImplementation = vi.fn(async (): Promise<Response> => jsonResponse({
+      data: {
+        intentId: 'connect_intent_123',
+        type: 'checkout',
+        status: 'completed',
+        returnPath: '/thanks',
+        expiresAt: '2026-06-22T00:00:00.000Z',
+        result: { cartCompletion: { orderId }, transactionHash: '0xtransaction' },
+      },
+    }));
+
+    const intent = await getConnectIntent({
+      apiUrl: 'https://rare-api.test',
+      fetch: fetchImplementation,
+      intentId: 'connect_intent_123',
+    });
+
+    expect(intent.result).toEqual({ cartCompletion: { orderId }, transactionHash: '0xtransaction' });
+  });
+
   it('parses intent status carrying an offer snapshot with buyer and expiry terms', async () => {
     const fetchImplementation = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const request = input instanceof Request ? input : new Request(input, init);
