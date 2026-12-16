@@ -24,6 +24,12 @@ export type ConnectIntentStatus =
 
 export type ConnectIntentResult = {
   approvalTxHash?: string;
+  /**
+   * Present on a completed Cart checkout. `orderId` identifies the confirmed
+   * order, so the site that started the checkout can show it or report the
+   * purchase to its own analytics.
+   */
+  cartCompletion?: { orderId: string };
   referenceId?: string;
   sessionId?: string;
   transactionHash?: string;

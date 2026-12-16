@@ -602,6 +602,16 @@ const outcome = resolveConnectIntentOutcome(intent);
 
 `outcome.kind` is `pending`, `completed`, or `failed`.
 
+A completed Cart checkout carries its confirmed order in `outcome.result.cartCompletion.orderId`. The hosted Connect pages do not load your site's analytics or advertising tags, so report the purchase from your own site, under your own visitors' consent:
+
+```ts
+if (outcome.kind === 'completed' && outcome.result?.cartCompletion !== undefined) {
+  reportPurchase(outcome.result.cartCompletion.orderId); // your own analytics
+}
+```
+
+Treat the order ID as a reference to look the order up, not as proof of what was paid: read amounts from your backend or the order receipt.
+
 `intent.type` and the snapshot's `actionType` and `targetKind` can carry values added to Rare API after your SDK version, so handle an unrecognized value instead of assuming the list is closed.
 
 ## Optional Auth Flow

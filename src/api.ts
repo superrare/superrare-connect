@@ -141,6 +141,7 @@ const connectIntentSchema = z.object({
   }).optional(),
   result: z.object({
     approvalTxHash: z.string().optional(),
+    cartCompletion: z.object({ orderId: z.string() }).optional(),
     referenceId: z.string().optional(),
     sessionId: z.string().optional(),
     transactionHash: z.string().optional(),
